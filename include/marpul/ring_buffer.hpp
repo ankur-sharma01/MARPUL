@@ -2,10 +2,9 @@
 //
 // ring_buffer.hpp
 //
-// Lock-free multi-producer / single-consumer (MPSC) ring buffer used on the
-// market-data ingestion path: one or more producer threads (exchange feed
-// handlers) publish fixed-size records; a single dedicated consumer thread
-// drains them into the calculation engine.
+// Mutex-free multi-producer / single-consumer (MPSC) bounded ring buffer:
+// one or more producer threads publish fixed-size records; a single dedicated
+// consumer thread drains them. Originally written for a market-data feed path.
 //
 // Design notes
 // ------------
@@ -17,17 +16,22 @@
 //   sequence counter (marking a slot free) shares a cache line with the
 //   payload bytes a producer is about to write, and the two threads end up
 //   fighting over that line on every single slot recycle (false sharing).
-//   Measured on an ARM Neoverse-N1 box this alone was worth low-single-digit
-//   microseconds of tail latency per publish under load.
+//   (The effect size is machine-dependent; see bench/ and docs/design.md.)
+// * The statistics counters (published/consumed/stalls) each get their own
+//   cache line too, so the consumer's counter updates never invalidate the
+//   line producers write to.
 // * Slot lifecycle: seq == index (free) -> seq == index + 1 (published,
 //   ready to consume) -> seq == index + CAPACITY (free again for the next
 //   lap). This is what lets multiple producers land on the same slot index
 //   across different laps without a lock.
-// * publish() spins rather than fails when the ring is full. For a feed
-//   handler that must not drop or reorder ticks, stalling the producer is
-//   the correct failure mode — the alternative is silently corrupting or
-//   dropping market data. approx_fill() / stalls() exist so the consumer
-//   side can alert if it's falling behind.
+// * publish() waits (spin, then yield) rather than failing when the ring is
+//   full. For a feed that must not drop or reorder records, stalling the
+//   producer is the correct failure mode. approx_fill() / stalls() exist so
+//   the consumer side can alert if it's falling behind.
+// * Progress guarantee: there are no mutexes, but this is NOT lock-free in the
+//   strict progress sense. A producer that is descheduled after claiming a
+//   slot but before publishing it blocks the consumer at that slot, and a
+//   stalled consumer blocks producers once the ring is full.
 //
 // Not safe for multiple concurrent consumers — that would need a proper
 // MPMC scheme (e.g. distinct claim/publish sequences per consumer group).
@@ -39,6 +43,7 @@
 #include <cassert>
 #include <cstdlib>
 #include <new>
+#include <thread>
 
 #if defined(__aarch64__)
     #define MARPUL_CPU_RELAX() __asm__ volatile("yield" ::: "memory")
@@ -92,11 +97,12 @@ class RingBuffer {
     PaddedAtomic<int64_t> enqueue_pos_{0}; // claimed by producers via fetch_add
     PaddedAtomic<int64_t> dequeue_pos_{0}; // advanced by the single consumer
 
-    std::atomic<uint64_t> published_{0};
-    std::atomic<uint64_t> consumed_{0};
-    std::atomic<uint64_t> stalls_{0}; // times a producer spun past kWarnSpins
+    PaddedAtomic<uint64_t> published_{0};
+    PaddedAtomic<uint64_t> consumed_{0};
+    PaddedAtomic<uint64_t> stalls_{0}; // times a producer waited past kWarnSpins
 
-    static constexpr int kWarnSpins = 100'000;
+    static constexpr int kWarnSpins  = 100'000;
+    static constexpr int kSpinBudget = 1024; // pause-spins before yielding the CPU
 
 public:
     RingBuffer()
@@ -108,7 +114,9 @@ public:
             new (&slots_[i]) Slot();
             slots_[i].seq.store(static_cast<int64_t>(i), std::memory_order_relaxed);
         }
-        std::atomic_thread_fence(std::memory_order_seq_cst);
+        // No fence needed: the ring is fully initialised before any thread that
+        // uses it is started, and thread creation synchronizes-with the new
+        // thread's start. (A fence here also isn't understood by TSan.)
     }
 
     ~RingBuffer() noexcept {
@@ -120,9 +128,12 @@ public:
     RingBuffer& operator=(const RingBuffer&) = delete;
 
     // Thread-safe from any number of producer threads.
-    // Spins until the target slot has been freed by the consumer.
-    void publish(const uint8_t* data, uint32_t size) noexcept {
-        assert(size > 0 && size <= SlotBytes);
+    // Waits (spin, then yield) until the target slot has been freed by the
+    // consumer. Returns false, without claiming a slot, if `size` is 0 or
+    // larger than SlotBytes (checked in release builds too, because an
+    // oversized memcpy would corrupt the neighbouring slot).
+    bool publish(const uint8_t* data, uint32_t size) noexcept {
+        if (size == 0 || size > SlotBytes) return false;
 
         const int64_t pos = enqueue_pos_.value.fetch_add(1, std::memory_order_relaxed);
         Slot& slot = slots_[pos & kMask];
@@ -132,9 +143,15 @@ public:
             const int64_t seq = slot.seq.load(std::memory_order_acquire);
             if (seq - pos == 0) break; // slot is free for this lap
             if (++spins == kWarnSpins) {
-                stalls_.fetch_add(1, std::memory_order_relaxed);
+                stalls_.value.fetch_add(1, std::memory_order_relaxed);
             }
-            MARPUL_CPU_RELAX();
+            if (spins < kSpinBudget) {
+                MARPUL_CPU_RELAX();
+            } else {
+                // Ring full for a while: let the consumer run (matters when
+                // there are more runnable threads than cores).
+                std::this_thread::yield();
+            }
         }
 
         std::memcpy(slot.data, data, size);
@@ -143,7 +160,8 @@ public:
         // release: everything written above must be visible before the
         // consumer observes the new sequence number.
         slot.seq.store(pos + 1, std::memory_order_release);
-        published_.fetch_add(1, std::memory_order_relaxed);
+        published_.value.fetch_add(1, std::memory_order_relaxed);
+        return true;
     }
 
     // Single-consumer only. Returns false if no slot is ready yet.
@@ -157,7 +175,7 @@ public:
         if (seq - (pos + 1) != 0) return false;
 
         handler(static_cast<const uint8_t*>(slot.data), slot.size);
-        consumed_.fetch_add(1, std::memory_order_relaxed);
+        consumed_.value.fetch_add(1, std::memory_order_relaxed);
 
         // release: free the slot for the next lap only after the handler
         // has finished reading it.
@@ -182,9 +200,9 @@ public:
         return static_cast<size_t>(d < static_cast<int64_t>(Capacity) ? d : Capacity);
     }
 
-    uint64_t published() const noexcept { return published_.load(std::memory_order_relaxed); }
-    uint64_t consumed()  const noexcept { return consumed_.load(std::memory_order_relaxed); }
-    uint64_t stalls()    const noexcept { return stalls_.load(std::memory_order_relaxed); }
+    uint64_t published() const noexcept { return published_.value.load(std::memory_order_relaxed); }
+    uint64_t consumed()  const noexcept { return consumed_.value.load(std::memory_order_relaxed); }
+    uint64_t stalls()    const noexcept { return stalls_.value.load(std::memory_order_relaxed); }
     static constexpr size_t capacity()  noexcept { return Capacity; }
 };
 

@@ -1,0 +1,15 @@
+# ring_buffer_bench 5000 <producer_cpu> <consumer_cpu> 7 500
+# Intel Core i5-13500H, WSL2 Ubuntu, g++ 13.3.0, Release build, 18 Dec 2026
+# (run manually for four CPU pairs; each pair is on different physical cores per `lscpu -e`)
+=== producer/consumer CPUs: 0 2 ===
+default scheduler:         p50=   0.19us  p95=   0.42us  p99=  14.74us  worst-max=   804.18us  (median of 7 runs, n=5000/run)
+pinned to separate cores:  p50=   0.21us  p95=   0.46us  p99=  79.48us  worst-max=  1015.59us  (median of 7 runs, n=5000/run)
+=== producer/consumer CPUs: 0 4 ===
+default scheduler:         p50=   0.23us  p95=   0.42us  p99=  24.87us  worst-max=  1001.63us  (median of 7 runs, n=5000/run)
+pinned to separate cores:  p50=   0.22us  p95=   0.47us  p99=  55.11us  worst-max=   949.41us  (median of 7 runs, n=5000/run)
+=== producer/consumer CPUs: 2 6 ===
+default scheduler:         p50=   0.22us  p95=   0.40us  p99=  13.29us  worst-max=   817.44us  (median of 7 runs, n=5000/run)
+pinned to separate cores:  p50=   0.20us  p95=   0.47us  p99=  37.48us  worst-max=   810.09us  (median of 7 runs, n=5000/run)
+=== producer/consumer CPUs: 4 8 ===
+default scheduler:         p50=   0.19us  p95=   0.44us  p99=  11.50us  worst-max=   996.77us  (median of 7 runs, n=5000/run)
+pinned to separate cores:  p50=   0.20us  p95=   0.50us  p99=  39.52us  worst-max=   845.14us  (median of 7 runs, n=5000/run)

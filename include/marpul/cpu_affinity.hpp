@@ -91,7 +91,7 @@ inline bool lock_memory() noexcept {
 }
 
 // Touch every page of `bytes` of stack up front, so the first deep call
-// during market hours doesn't take a page fault.
+// on the hot path doesn't take a page fault.
 inline void pretouch_stack(size_t bytes = 512 * 1024) noexcept {
     static constexpr size_t kPage = 4096;
     volatile char* p = static_cast<volatile char*>(__builtin_alloca(bytes));

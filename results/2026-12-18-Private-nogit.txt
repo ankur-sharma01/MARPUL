@@ -1,0 +1,37 @@
+# marpul benchmark run
+# date      : 2026-12-18T05:39:14Z
+# commit    : nogit (dirty working tree)
+# kernel    : Linux 6.6.87.2-microsoft-standard-WSL2 x86_64
+# Architecture:                         x86_64
+# CPU(s):                               16
+# Model name:                           13th Gen Intel(R) Core(TM) i5-13500H
+# Thread(s) per core:                   2
+# Core(s) per socket:                   8
+# Socket(s):                            1
+
+## throughput: marpul::RingBuffer vs mutex + bounded queue
+# environment
+#   cpu model            : 13th Gen Intel(R) Core(TM) i5-13500H
+#   hardware_concurrency : 16
+#   compiler             : gcc 13.3.0
+#   build                : NDEBUG (release)
+# per_producer=1000000 runs=7 pin=0  slot=16B capacity=65536
+mutex + bounded queue  producers=1  median=   9.703 Mmsg/s   range=[   9.035 ..   10.356]
+marpul::RingBuffer     producers=1  median=  22.518 Mmsg/s   range=[  18.068 ..   25.929]
+
+mutex + bounded queue  producers=2  median=   7.907 Mmsg/s   range=[   7.198 ..    8.353]
+marpul::RingBuffer     producers=2  median=  19.445 Mmsg/s   range=[  17.533 ..   61.380]
+
+mutex + bounded queue  producers=4  median=   3.065 Mmsg/s   range=[   2.940 ..    3.190]
+marpul::RingBuffer     producers=4  median=  26.713 Mmsg/s   range=[  23.439 ..   29.975]
+
+
+## publish-to-consume latency, paced 2 kHz feed
+# environment
+#   cpu model            : 13th Gen Intel(R) Core(TM) i5-13500H
+#   hardware_concurrency : 16
+#   compiler             : gcc 13.3.0
+#   build                : NDEBUG (release)
+# messages=5000 runs=7 pace_us=500 producer_core=0 consumer_core=1
+default scheduler:         p50=   0.24us  p95=   0.47us  p99=  10.90us  worst-max=   647.43us  (median of 7 runs, n=5000/run)
+pinned to separate cores:  p50=   0.23us  p95=   0.45us  p99=  18.22us  worst-max=   784.61us  (median of 7 runs, n=5000/run)
